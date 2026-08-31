@@ -1,69 +1,76 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, Pressable, Alert, ActivityIndicator } from 'react-native';
-import MapView, { Marker, Circle } from 'react-native-maps';
+import {
+  View,
+  Text,
+  StyleSheet,
+  Pressable,
+  Alert,
+  ActivityIndicator,
+  TextInput,
+  ScrollView,
+} from 'react-native';
+import MapView, { Marker } from 'react-native-maps';
 import * as Location from 'expo-location';
-import { getDistanceInMeters } from '../utils/distance';
-
-const OFFICE_COORDS = { latitude: 23.7942, longitude: 90.4031 }; // Headquarters Coords
-const ALLOWED_RADIUS = 200; // Radius limit in meters
+import { submitAttendanceRequestApi } from '../services/attendanceService';
+import {
+  getCurrentDateString,
+  getCurrentTimeString,
+  getGoogleMapsUrl,
+  getReadableLocationName,
+} from '../utils/attendanceHelper';
 
 export default function AttendanceRadius() {
   const [location, setLocation] = useState(null);
-  const [distance, setDistance] = useState(null);
-  const [isInside, setIsInside] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [locationName, setLocationName] = useState('');
+  const [loadingLocation, setLoadingLocation] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
+
+  // Form State matching API payload
+  const [entryType, setEntryType] = useState('REMOTE'); // 'REMOTE' | 'OFFICE' | 'FIELD'
+  const [actionType, setActionType] = useState('CHECK_IN'); // 'CHECK_IN' | 'CHECK_OUT' | 'BOTH'
+  const [reason, setReason] = useState('Working remotely from home');
+  const [lastSubmission, setLastSubmission] = useState(null);
 
   useEffect(() => {
     let subscription = null;
 
     (async () => {
       try {
-        let { status } = await Location.requestForegroundPermissionsAsync();
+        const { status } = await Location.requestForegroundPermissionsAsync();
         if (status !== 'granted') {
-          setErrorMsg('Location permission was denied.');
-          setLoading(false);
+          setErrorMsg('Location permission was denied. Real GPS is required for attendance.');
+          setLoadingLocation(false);
           return;
         }
 
-        // Get initial location
         const currentLoc = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
+          accuracy: Location.Accuracy.High,
         });
         setLocation(currentLoc);
-        const initialDist = getDistanceInMeters(
-          currentLoc.coords.latitude,
-          currentLoc.coords.longitude,
-          OFFICE_COORDS.latitude,
-          OFFICE_COORDS.longitude
-        );
-        setDistance(initialDist);
-        setIsInside(initialDist <= ALLOWED_RADIUS);
-        setLoading(false);
 
-        // Watch position updates
+        const name = await getReadableLocationName(
+          currentLoc.coords.latitude,
+          currentLoc.coords.longitude
+        );
+        setLocationName(name);
+        setLoadingLocation(false);
+
+        // Keep GPS up to date
         subscription = await Location.watchPositionAsync(
           {
             accuracy: Location.Accuracy.Balanced,
-            timeInterval: 5000,
-            distanceInterval: 5,
+            timeInterval: 15000,
+            distanceInterval: 10,
           },
-          (loc) => {
+          async (loc) => {
             setLocation(loc);
-            const dist = getDistanceInMeters(
-              loc.coords.latitude,
-              loc.coords.longitude,
-              OFFICE_COORDS.latitude,
-              OFFICE_COORDS.longitude
-            );
-            setDistance(dist);
-            setIsInside(dist <= ALLOWED_RADIUS);
           }
         );
       } catch (err) {
-        console.error('Location service error:', err);
-        setErrorMsg('Failed to acquire location.');
-        setLoading(false);
+        console.error('Location error:', err);
+        setErrorMsg('Failed to acquire live GPS coordinates.');
+        setLoadingLocation(false);
       }
     })();
 
@@ -74,21 +81,100 @@ export default function AttendanceRadius() {
     };
   }, []);
 
-  const handlePunchIn = () => {
-    Alert.alert(
-      'Success',
-      `Attendance registered successfully!\nDistance: ${distance.toFixed(1)}m from HQ.`
-    );
+  const refreshLocation = async () => {
+    setLoadingLocation(true);
+    try {
+      const currentLoc = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.High,
+      });
+      setLocation(currentLoc);
+      const name = await getReadableLocationName(
+        currentLoc.coords.latitude,
+        currentLoc.coords.longitude
+      );
+      setLocationName(name);
+    } catch (err) {
+      console.error('Refresh GPS error:', err);
+    } finally {
+      setLoadingLocation(false);
+    }
+  };
+
+  const handleSubmitAttendance = async () => {
+    if (!location) {
+      Alert.alert('GPS Required', 'Please wait for GPS coordinates to be acquired.');
+      return;
+    }
+
+    if (!reason.trim()) {
+      Alert.alert('Validation Error', 'Please enter a reason for this attendance request.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const now = new Date();
+      const dateStr = getCurrentDateString(now);
+      const timeStr = getCurrentTimeString(now);
+      const lat = location.coords.latitude;
+      const lon = location.coords.longitude;
+      const resolvedLocationName =
+        locationName || (await getReadableLocationName(lat, lon));
+      const mapUrl = getGoogleMapsUrl(lat, lon);
+
+      const payload = {
+        date: dateStr,
+        checkInTime: actionType === 'CHECK_OUT' ? null : timeStr,
+        checkOutTime: actionType === 'CHECK_IN' ? null : timeStr,
+        entryType,
+        reason: reason.trim(),
+        activeStatus: true,
+        currentLocationName: resolvedLocationName,
+        currentLocationUrl: mapUrl,
+        latitude: String(lat),
+        longitude: String(lon),
+      };
+
+      const response = await submitAttendanceRequestApi(payload);
+
+      setLastSubmission({
+        time: timeStr,
+        date: dateStr,
+        type: entryType,
+        action: actionType,
+        location: resolvedLocationName,
+      });
+
+      Alert.alert(
+        'Success',
+        `Attendance request submitted successfully!\n\nDate: ${dateStr}\nTime: ${timeStr}\nType: ${entryType}\nLocation: ${resolvedLocationName}`
+      );
+    } catch (err) {
+      console.error('Attendance API Error:', err);
+      const errorDetail =
+        err.response?.data?.message ||
+        err.response?.data?.error ||
+        err.message ||
+        'Failed to connect to attendance API server.';
+      Alert.alert('Attendance Submission Failed', errorDetail);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
     <View style={styles.card}>
-      <Text style={styles.title}>Workplace Attendance Check</Text>
+      <View style={styles.headerRow}>
+        <Text style={styles.title}>Submit Attendance Request</Text>
+        <Pressable onPress={refreshLocation} style={styles.refreshBtn}>
+          <Text style={styles.refreshBtnText}>🔄 Refresh GPS</Text>
+        </Pressable>
+      </View>
 
-      {loading ? (
+      {loadingLocation ? (
         <View style={styles.loaderContainer}>
           <ActivityIndicator size="large" color="#10B981" />
-          <Text style={styles.loaderText}>Acquiring GPS location...</Text>
+          <Text style={styles.loaderText}>Acquiring real-time GPS location...</Text>
         </View>
       ) : errorMsg ? (
         <View style={styles.errorContainer}>
@@ -96,72 +182,125 @@ export default function AttendanceRadius() {
         </View>
       ) : (
         <>
+          {/* Live Map Preview */}
           <View style={styles.mapContainer}>
             <MapView
               style={styles.map}
-              initialRegion={{
-                latitude: OFFICE_COORDS.latitude,
-                longitude: OFFICE_COORDS.longitude,
-                latitudeDelta: 0.006,
-                longitudeDelta: 0.006,
+              region={{
+                latitude: location?.coords?.latitude || 23.8103,
+                longitude: location?.coords?.longitude || 90.4125,
+                latitudeDelta: 0.008,
+                longitudeDelta: 0.008,
               }}
             >
-              {/* Office Headquarters Marker */}
-              <Marker
-                coordinate={OFFICE_COORDS}
-                title="Office HQ"
-                description="Registered Office Location"
-                pinColor="#8B5CF6"
-              />
-
-              {/* Live Employee Marker */}
               {location && (
                 <Marker
                   coordinate={{
                     latitude: location.coords.latitude,
                     longitude: location.coords.longitude,
                   }}
-                  title="My Position"
+                  title="Current Location"
+                  description={locationName || 'Live GPS Location'}
                   pinColor="#10B981"
                 />
               )}
-
-              {/* Geofence boundary visual */}
-              <Circle
-                center={OFFICE_COORDS}
-                radius={ALLOWED_RADIUS}
-                strokeColor="#10B981"
-                fillColor="rgba(16, 185, 129, 0.15)"
-                strokeWidth={2}
-              />
             </MapView>
           </View>
 
-          <View style={styles.infoContainer}>
-            <Text style={styles.distanceLabel}>
-              Distance to HQ:{' '}
-              <Text style={styles.distanceValue}>
-                {distance !== null ? `${distance.toFixed(1)} meters` : 'Calculating...'}
+          {/* Location details card */}
+          <View style={styles.infoBox}>
+            <Text style={styles.infoLabel}>Current Location:</Text>
+            <Text style={styles.infoValue}>📍 {locationName || 'Resolving address...'}</Text>
+            {location && (
+              <Text style={styles.coordsValue}>
+                Coordinates: {location.coords.latitude.toFixed(6)}, {location.coords.longitude.toFixed(6)}
               </Text>
-            </Text>
-            <Text style={[styles.statusBadge, isInside ? styles.insideBadge : styles.outsideBadge]}>
-              {isInside ? 'Within Allowed Radius' : 'Outside Allowed Radius'}
-            </Text>
+            )}
           </View>
 
+          {/* Entry Type Selection */}
+          <Text style={styles.sectionLabel}>Entry Type</Text>
+          <View style={styles.btnGroup}>
+            {['REMOTE', 'OFFICE', 'FIELD'].map((type) => (
+              <Pressable
+                key={type}
+                style={[styles.groupBtn, entryType === type && styles.groupBtnActive]}
+                onPress={() => {
+                  setEntryType(type);
+                  if (type === 'REMOTE') setReason('Working remotely from home');
+                  else if (type === 'FIELD') setReason('On-site client field visit');
+                  else setReason('Office attendance check-in');
+                }}
+              >
+                <Text
+                  style={[styles.groupBtnText, entryType === type && styles.groupBtnTextActive]}
+                >
+                  {type}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+
+          {/* Action Type Selection */}
+          <Text style={styles.sectionLabel}>Action Type</Text>
+          <View style={styles.btnGroup}>
+            {[
+              { id: 'CHECK_IN', label: 'Check In' },
+              { id: 'CHECK_OUT', label: 'Check Out' },
+              { id: 'BOTH', label: 'Check In & Out' },
+            ].map((item) => (
+              <Pressable
+                key={item.id}
+                style={[styles.groupBtn, actionType === item.id && styles.groupBtnActive]}
+                onPress={() => setActionType(item.id)}
+              >
+                <Text
+                  style={[styles.groupBtnText, actionType === item.id && styles.groupBtnTextActive]}
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+
+          {/* Reason Input */}
+          <Text style={styles.sectionLabel}>Reason</Text>
+          <TextInput
+            style={styles.input}
+            value={reason}
+            onChangeText={setReason}
+            placeholder="Enter reason for attendance..."
+            placeholderTextColor="#94a3b8"
+            multiline
+            numberOfLines={2}
+          />
+
+          {/* Submit Button */}
           <Pressable
-            disabled={!isInside}
+            disabled={isSubmitting || loadingLocation}
             style={({ pressed }) => [
-              styles.punchButton,
-              !isInside && styles.disabledButton,
-              isInside && pressed && styles.pressedButton,
+              styles.submitButton,
+              pressed && styles.submitButtonPressed,
+              (isSubmitting || loadingLocation) && styles.submitButtonDisabled,
             ]}
-            onPress={handlePunchIn}
+            onPress={handleSubmitAttendance}
           >
-            <Text style={styles.punchText}>
-              {isInside ? 'Punch In Attendance' : 'Out of Range (200m)'}
-            </Text>
+            {isSubmitting ? (
+              <ActivityIndicator color="#ffffff" size="small" />
+            ) : (
+              <Text style={styles.submitButtonText}>Submit Attendance Request</Text>
+            )}
           </Pressable>
+
+          {/* Last submitted summary */}
+          {lastSubmission && (
+            <View style={styles.lastSubmissionBox}>
+              <Text style={styles.lastSubmissionTitle}>✓ Last Attendance Submitted</Text>
+              <Text style={styles.lastSubmissionText}>
+                {lastSubmission.type} ({lastSubmission.action}) at {lastSubmission.time} on {lastSubmission.date}
+              </Text>
+            </View>
+          )}
         </>
       )}
     </View>
@@ -180,93 +319,168 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     elevation: 3,
   },
-  title: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#212121',
+  headerRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
     marginBottom: 12,
   },
+  title: {
+    fontSize: 17,
+    fontWeight: '700',
+    color: '#1e293b',
+  },
+  refreshBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    backgroundColor: '#f1f5f9',
+  },
+  refreshBtnText: {
+    fontSize: 12,
+    color: '#475569',
+    fontWeight: '600',
+  },
   loaderContainer: {
-    height: 200,
+    height: 180,
     justifyContent: 'center',
     alignItems: 'center',
   },
   loaderText: {
     marginTop: 8,
-    color: '#757575',
-    fontSize: 14,
+    color: '#64748b',
+    fontSize: 13,
   },
   errorContainer: {
-    height: 200,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#FEE2E2',
+    padding: 16,
+    backgroundColor: '#fee2e2',
     borderRadius: 12,
+    alignItems: 'center',
+    marginVertical: 10,
   },
   errorText: {
-    color: '#DC2626',
-    fontSize: 14,
+    color: '#dc2626',
+    fontSize: 13,
     fontWeight: '600',
+    textAlign: 'center',
   },
   mapContainer: {
-    height: 200,
+    height: 160,
     borderRadius: 12,
     overflow: 'hidden',
     marginBottom: 12,
     borderWidth: 1,
-    borderColor: '#E8EAEF',
+    borderColor: '#e2e8f0',
   },
   map: {
     ...StyleSheet.absoluteFillObject,
   },
-  infoContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
+  infoBox: {
+    backgroundColor: '#f8fafc',
+    borderRadius: 10,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
     marginBottom: 14,
-    flexWrap: 'wrap',
-    gap: 8,
   },
-  distanceLabel: {
+  infoLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#64748b',
+    textTransform: 'uppercase',
+    marginBottom: 2,
+  },
+  infoValue: {
     fontSize: 14,
-    color: '#757575',
+    fontWeight: '600',
+    color: '#1e293b',
+    marginBottom: 4,
   },
-  distanceValue: {
+  coordsValue: {
+    fontSize: 11,
+    color: '#64748b',
+  },
+  sectionLabel: {
+    fontSize: 13,
     fontWeight: '700',
-    color: '#212121',
+    color: '#334155',
+    marginBottom: 6,
+    marginTop: 4,
   },
-  statusBadge: {
-    fontSize: 12,
+  btnGroup: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 12,
+  },
+  groupBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    alignItems: 'center',
+    backgroundColor: '#f8fafc',
+  },
+  groupBtnActive: {
+    borderColor: '#10B981',
+    backgroundColor: 'rgba(16, 185, 129, 0.1)',
+  },
+  groupBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#64748b',
+  },
+  groupBtnTextActive: {
+    color: '#10B981',
     fontWeight: '700',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 20,
-    overflow: 'hidden',
   },
-  insideBadge: {
-    backgroundColor: 'rgba(16, 185, 129, 0.15)',
-    color: '#048F61',
+  input: {
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 14,
+    color: '#1e293b',
+    backgroundColor: '#ffffff',
+    marginBottom: 14,
+    minHeight: 50,
+    textAlignVertical: 'top',
   },
-  outsideBadge: {
-    backgroundColor: 'rgba(254, 43, 63, 0.1)',
-    color: '#FE2B3F',
-  },
-  punchButton: {
+  submitButton: {
     backgroundColor: '#10B981',
     paddingVertical: 14,
-    borderRadius: 12,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  pressedButton: {
+  submitButtonPressed: {
     backgroundColor: '#048F61',
   },
-  disabledButton: {
+  submitButtonDisabled: {
     backgroundColor: '#cbd5e1',
   },
-  punchText: {
+  submitButtonText: {
     color: '#ffffff',
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
+  },
+  lastSubmissionBox: {
+    marginTop: 12,
+    padding: 10,
+    backgroundColor: 'rgba(16, 185, 129, 0.08)',
+    borderRadius: 8,
+    borderLeftWidth: 4,
+    borderLeftColor: '#10B981',
+  },
+  lastSubmissionTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#048F61',
+    marginBottom: 2,
+  },
+  lastSubmissionText: {
+    fontSize: 12,
+    color: '#334155',
   },
 });

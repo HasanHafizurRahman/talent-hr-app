@@ -1,5 +1,6 @@
 import { createSlice } from '@reduxjs/toolkit';
 import * as SecureStore from 'expo-secure-store';
+import { parseJwt } from '../utils/jwt';
 
 const initialState = {
   user: null,
@@ -13,8 +14,9 @@ const authSlice = createSlice({
   initialState,
   reducers: {
     login(state, action) {
-      state.token = action.payload.token;
-      state.user = action.payload.user || null;
+      const token = action.payload.token;
+      state.token = token;
+      state.user = action.payload.user || parseJwt(token);
     },
     logout(state) {
       state.token = null;
@@ -27,6 +29,7 @@ const authSlice = createSlice({
     setAuth(state, action) {
       const { token } = action.payload;
       state.token = token;
+      state.user = action.payload.user || parseJwt(token);
       // Perform async side effect for token storage
       SecureStore.setItemAsync('authToken', token).catch((err) =>
         console.error('Failed to save token on setAuth', err)
